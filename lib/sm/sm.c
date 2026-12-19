@@ -672,6 +672,56 @@ ext_mem_client_id_t sm_vm_get_id(struct sm_vm* vm) {
 }
 
 #if LIB_SM_WITH_FFA_LOOP
+/* PSCI calls that power a PE down, as the SPMC names them */
+#define PSCI_CPU_SUSPEND_SMC32 0x84000001U
+#define PSCI_CPU_OFF 0x84000002U
+#define PSCI_CPU_SUSPEND_SMC64 0xc4000001U
+
+/*
+ * Power management messages of the SPMC, which Trusty subscribes to in its
+ * manifest. The PE loses its state, the secure timer and the interrupt
+ * controller's included, between the PSCI request and the warm boot request
+ * that resumes this execution context: save and restore that state, as the
+ * Trusty SPD has Trusty do with SMC_FC_CPU_SUSPEND and SMC_FC_CPU_RESUME.
+ */
+static long sm_ffa_handle_pm_msg(uint32_t msg, struct smc_ret18* regs) {
+    uint16_t sender = (regs->r1 >> 16) & 0xffffU;
+
+    regs->r2 = FFA_FRAMEWORK_MSG_PM_RESP | FFA_FRAMEWORK_MSG_FLAG;
+
+    /* The SPMC lets no normal world endpoint use a secure world ID */
+    if (!(sender & FFA_ENDPOINT_ID_SECURE)) {
+        dprintf(CRITICAL, "Power management message from 0x%x\n", sender);
+        return FFA_ERROR_DENIED;
+    }
+
+    switch (msg) {
+    case FFA_FRAMEWORK_MSG_PSCI_REQ:
+        switch ((uint32_t)regs->r3) {
+        case PSCI_CPU_OFF:
+        case PSCI_CPU_SUSPEND_SMC32:
+        case PSCI_CPU_SUSPEND_SMC64:
+            LTRACEF_LEVEL(1, "PE power down (0x%lx) on cpu %u\n", regs->r3,
+                          arch_curr_cpu_num());
+            lk_init_level_all(LK_INIT_FLAG_CPU_OFF);
+            return 0;
+
+        default:
+            dprintf(CRITICAL, "Unhandled PSCI request: 0x%lx\n", regs->r3);
+            return FFA_ERROR_NOT_SUPPORTED;
+        }
+
+    case FFA_FRAMEWORK_MSG_WARM_BOOT_REQ:
+        LTRACEF_LEVEL(1, "PE warm boot (%lu) on cpu %u\n", regs->r3,
+                      arch_curr_cpu_num());
+        lk_init_level_all(LK_INIT_FLAG_CPU_ON);
+        return 0;
+
+    default:
+        return FFA_ERROR_NOT_SUPPORTED;
+    }
+}
+
 static long sm_ffa_handle_framework_msg(struct smc_ret18* regs) {
     uint32_t msg = regs->r2 & FFA_FRAMEWORK_MSG_MASK;
     ext_mem_obj_id_t client_id = regs->r5 & 0xffffU;
@@ -780,6 +830,10 @@ static long sm_ffa_handle_framework_msg(struct smc_ret18* regs) {
         LTRACEF_LEVEL(1, "VM destruction returning %ld\n", ret);
         regs->r2 = FFA_FRAMEWORK_MSG_VM_DESTROYED_RESP | FFA_FRAMEWORK_MSG_FLAG;
         return ret;
+
+    case FFA_FRAMEWORK_MSG_PSCI_REQ:
+    case FFA_FRAMEWORK_MSG_WARM_BOOT_REQ:
+        return sm_ffa_handle_pm_msg(msg, regs);
 
     default:
         dprintf(CRITICAL, "Unhandled FF-A framework message: %x\n", msg);
