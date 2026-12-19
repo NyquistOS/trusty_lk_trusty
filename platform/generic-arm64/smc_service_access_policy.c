@@ -42,6 +42,80 @@ static bool equal_uuid(const struct uuid* a, const struct uuid* b) {
     return memcmp(a, b, sizeof(struct uuid)) == 0;
 }
 
+#if defined(WITH_MTK_DEVICE_KEY) && WITH_MTK_DEVICE_KEY
+/*
+ * MediaTek MT6765 device-key access policy.
+ *
+ * BL31 exposes the device's hardware-unique key through the MediaTek SiP
+ * fast SMC MT6765_SIP_TEE_GET_KEY (0xc2000600), which only answers secure
+ * callers. The hwcrypto TA fetches the key once at start-up through the
+ * kernel smc service to seed its key derivation. Restrict that SMC to the
+ * hwcrypto TA, and only for the DEVICE key id (0); no other SMC and no
+ * other caller may reach it through the smc service.
+ */
+#define MT6765_SIP_TEE_GET_KEY 0xc2000600U
+#define MT6765_TEE_KEY_DEVICE 0U
+
+/* hwcrypto TA UUID: 23fe5938-ccd5-4a78-8baf-0f3d05ffc2df (GEN_HWCRYPTO_UUID) */
+static const struct uuid mtk_hwcrypto_uuid = {
+        0x23fe5938,
+        0xccd5,
+        0x4a78,
+        {0x8b, 0xaf, 0x0f, 0x3d, 0x05, 0xff, 0xc2, 0xdf},
+};
+
+static int mtk_device_key_access_policy(uint32_t smc_nr) {
+    if (smc_nr == MT6765_SIP_TEE_GET_KEY) {
+        return NO_ERROR;
+    }
+    return ERR_ACCESS_DENIED;
+}
+
+static int mtk_device_key_request_check(uint32_t smc_nr,
+                                        const struct uuid* uuid,
+                                        const struct smc_msg* request) {
+    if (smc_nr != MT6765_SIP_TEE_GET_KEY) {
+        return ERR_ACCESS_DENIED;
+    }
+    /* params[1] is the key id; only the DEVICE key may be requested. */
+    if (request->params[1] != MT6765_TEE_KEY_DEVICE) {
+        return ERR_INVALID_ARGS;
+    }
+    return NO_ERROR;
+}
+#endif /* WITH_MTK_DEVICE_KEY */
+
+#if defined(WITH_MTK_BOOT_INFO) && WITH_MTK_BOOT_INFO
+/*
+ * The root of trust the bootloader committed to BL31, for KeyMint only
+ * (trusty/hardware/mediatek/lib/keymint_boot_info).
+ */
+#define MT6765_SIP_TEE_GET_BOOT_INFO 0xc2000603U
+
+static const struct uuid keymint_uuid = {
+        0x5f902ace,
+        0x5e5c,
+        0x4cd8,
+        {0xae, 0x54, 0x87, 0xb8, 0x8c, 0x22, 0xdd, 0xaf},
+};
+
+static int mtk_boot_info_access_policy(uint32_t smc_nr) {
+    if (smc_nr == MT6765_SIP_TEE_GET_BOOT_INFO) {
+        return NO_ERROR;
+    }
+    return ERR_ACCESS_DENIED;
+}
+
+static int mtk_boot_info_request_check(uint32_t smc_nr,
+                                       const struct uuid* uuid,
+                                       const struct smc_msg* request) {
+    if (smc_nr != MT6765_SIP_TEE_GET_BOOT_INFO) {
+        return ERR_ACCESS_DENIED;
+    }
+    return NO_ERROR;
+}
+#endif /* WITH_MTK_BOOT_INFO */
+
 static int smc_test_access_policy(uint32_t smc_nr) {
     /*
      * SMC_FC_ECHO_ONE_ARG and SMC_FC64_ECHO_ONE_ARG used to test that we
@@ -100,6 +174,20 @@ void smc_load_access_policy(const struct uuid* uuid,
         policy->check_request = smc_test_request_check;
         return;
     }
+#if defined(WITH_MTK_DEVICE_KEY) && WITH_MTK_DEVICE_KEY
+    if (equal_uuid(uuid, &mtk_hwcrypto_uuid)) {
+        policy->check_access = mtk_device_key_access_policy;
+        policy->check_request = mtk_device_key_request_check;
+        return;
+    }
+#endif /* WITH_MTK_DEVICE_KEY */
+#if defined(WITH_MTK_BOOT_INFO) && WITH_MTK_BOOT_INFO
+    if (equal_uuid(uuid, &keymint_uuid)) {
+        policy->check_access = mtk_boot_info_access_policy;
+        policy->check_request = mtk_boot_info_request_check;
+        return;
+    }
+#endif /* WITH_MTK_BOOT_INFO */
     policy->check_access = default_access_policy;
     policy->check_request = default_request_check;
 }
